@@ -1,6 +1,6 @@
 from __future__ import annotations
 
-from datetime import datetime
+from datetime import datetime, timedelta
 
 from fastapi.testclient import TestClient
 
@@ -8,6 +8,7 @@ from app import work_discovery
 from app.db import create_schema, session_scope
 from app.ledger.service import create_bounty, ensure_genesis, pay_bounty
 from app.main import create_app
+from app.models import TreasuryProposal, utc_now
 from app.treasury import propose_treasury_action
 
 
@@ -77,6 +78,9 @@ def test_work_discovery_distinguishes_live_and_pending_create_work(sqlite_url: s
     assert body["state_definitions"]["pending_create"] == (
         "Public treasury proposal exists but the bounty row is not live yet."
     )
+    assert body["state_definitions"]["pending_create_due"] == (
+        "Public treasury proposal is past executes_after but still has no live bounty row."
+    )
     assert body["state_definitions"]["board_or_index"] == (
         "Index issues help discovery but are not claimable bounty work."
     )
@@ -114,6 +118,7 @@ def test_work_discovery_distinguishes_live_and_pending_create_work(sqlite_url: s
             "reward_mrwk": "75",
             "max_awards": 2,
             "effective_awards_remaining": 0,
+            "execution_due": False,
             "executes_after": pending_create_executes_after,
             "source_urls": {
                 "proposal": f"/api/v1/treasury/proposals/{pending_create.id}",
@@ -125,6 +130,58 @@ def test_work_discovery_distinguishes_live_and_pending_create_work(sqlite_url: s
     assert datetime.fromisoformat(pending_create_executes_after.replace("Z", "+00:00"))
     assert body["not_claimable"][0]["availability_state"] == "closed_or_exhausted"
     assert body["not_claimable"][0]["issue_number"] == 761
+
+
+def test_work_discovery_flags_overdue_pending_create_work(sqlite_url: str) -> None:
+    create_schema(sqlite_url)
+    with session_scope(sqlite_url) as session:
+        ensure_genesis(session)
+        future_create = propose_treasury_action(
+            session,
+            action="create_bounty",
+            payload={
+                "repo": "ramimbo/mergework",
+                "issue_number": 944,
+                "issue_url": "https://github.com/ramimbo/mergework/issues/944",
+                "title": "Future pending create bounty",
+                "reward_mrwk": "75",
+                "max_awards": 1,
+                "acceptance": "Future pending create proposal.",
+            },
+            proposed_by="maintainer",
+        )
+        overdue_create = propose_treasury_action(
+            session,
+            action="create_bounty",
+            payload={
+                "repo": "ramimbo/mergework",
+                "issue_number": 946,
+                "issue_url": "https://github.com/ramimbo/mergework/issues/946",
+                "title": "Overdue pending create bounty",
+                "reward_mrwk": "125",
+                "max_awards": 1,
+                "acceptance": "Overdue pending create proposal.",
+            },
+            proposed_by="maintainer",
+        )
+        stored_overdue = session.get(TreasuryProposal, overdue_create.id)
+        assert stored_overdue is not None
+        stored_overdue.executes_after = utc_now() - timedelta(minutes=5)
+
+    client = TestClient(create_app(database_url=sqlite_url, webhook_secret="secret"))
+
+    body = client.get("/api/v1/work-discovery").json()
+    opening_soon_by_issue = {item["issue_number"]: item for item in body["opening_soon"]}
+
+    assert opening_soon_by_issue[944]["proposal_id"] == future_create.id
+    assert opening_soon_by_issue[944]["availability_state"] == "pending_create"
+    assert opening_soon_by_issue[944]["execution_due"] is False
+    assert opening_soon_by_issue[944]["effective_awards_remaining"] == 0
+
+    assert opening_soon_by_issue[946]["proposal_id"] == overdue_create.id
+    assert opening_soon_by_issue[946]["availability_state"] == "pending_create_due"
+    assert opening_soon_by_issue[946]["execution_due"] is True
+    assert opening_soon_by_issue[946]["effective_awards_remaining"] == 0
 
 
 def test_work_discovery_limit_caps_public_buckets(sqlite_url: str) -> None:

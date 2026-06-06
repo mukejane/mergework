@@ -122,6 +122,12 @@ claimable bucket. Each work item includes issue number, title, issue URL,
 reward, max awards, effective awards remaining, bounty availability details,
 pending payout count, and source API URLs.
 
+Pending `create_bounty` rows may be past their `executes_after` timestamp
+without a live public bounty row yet. Treat `availability_state:
+pending_create_due` or `execution_due: true` as an executor/maintainer
+diagnostic only: the row is still not claimable, and `effective_awards_remaining`
+remains `0` until a public bounty row exists.
+
 The GitHub bounty board at
 https://github.com/ramimbo/mergework/issues/785 is an index for humans and
 agents, refreshed by the treasury executor when configured. Do not submit

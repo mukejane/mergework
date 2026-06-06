@@ -1,11 +1,12 @@
 from __future__ import annotations
 
+from datetime import UTC, datetime
 from typing import Any
 
 from sqlalchemy import select
 from sqlalchemy.orm import Session
 
-from app.models import Bounty, TreasuryProposal
+from app.models import Bounty, TreasuryProposal, utc_now
 from app.serializers import bounties_to_dict, public_utc_timestamp
 from app.treasury import proposal_payload
 
@@ -17,6 +18,9 @@ MAX_OPEN_BOUNTY_SCAN_ROWS = 500
 STATE_DEFINITIONS = {
     "live_bounty": "Public bounty row is open and has positive effective_awards_remaining.",
     "pending_create": "Public treasury proposal exists but the bounty row is not live yet.",
+    "pending_create_due": (
+        "Public treasury proposal is past executes_after but still has no live bounty row."
+    ),
     "pending_payout": "Accepted work has a pending pay_bounty proposal, not proof-backed payment.",
     "closed_or_exhausted": "Bounty is closed, paid, or has no effective award capacity.",
     "proposed_work": (
@@ -73,10 +77,17 @@ def _not_claimable_state(row: dict[str, Any]) -> str:
     return "closed_or_exhausted"
 
 
-def _pending_create_item(proposal: TreasuryProposal) -> dict[str, Any]:
+def _utc_aware(value: datetime) -> datetime:
+    if value.tzinfo is None:
+        return value.replace(tzinfo=UTC)
+    return value.astimezone(UTC)
+
+
+def _pending_create_item(proposal: TreasuryProposal, *, now: datetime | None = None) -> dict[str, Any]:
     payload = proposal_payload(proposal)
+    execution_due = _utc_aware(proposal.executes_after) <= _utc_aware(now or utc_now())
     return {
-        "availability_state": "pending_create",
+        "availability_state": "pending_create_due" if execution_due else "pending_create",
         "proposal_id": int(proposal.id),
         "issue_number": int(payload["issue_number"]),
         "title": str(payload["title"]),
@@ -84,6 +95,7 @@ def _pending_create_item(proposal: TreasuryProposal) -> dict[str, Any]:
         "reward_mrwk": str(payload["reward_mrwk"]),
         "max_awards": int(payload["max_awards"]),
         "effective_awards_remaining": 0,
+        "execution_due": execution_due,
         "executes_after": public_utc_timestamp(proposal.executes_after),
         "source_urls": {
             "proposal": f"/api/v1/treasury/proposals/{proposal.id}",
@@ -173,7 +185,10 @@ def work_discovery_to_dict(
         .order_by(TreasuryProposal.executes_after.asc(), TreasuryProposal.id.asc())
         .limit(capped_limit)
     ).all()
-    opening_soon = [_pending_create_item(proposal) for proposal in pending_create_proposals]
+    now = utc_now()
+    opening_soon = [
+        _pending_create_item(proposal, now=now) for proposal in pending_create_proposals
+    ]
 
     return {
         "type": "work_discovery",
